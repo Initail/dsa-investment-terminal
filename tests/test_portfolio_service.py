@@ -1,0 +1,1663 @@
+# -*- coding: utf-8 -*-
+"""Unit tests for portfolio replay service (P0 PR1 scope)."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import tempfile
+import threading
+import unittest
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Optional
+from unittest.mock import patch
+
+import pandas as pd
+from sqlalchemy.exc import OperationalError
+from sqlalchemy import select
+
+from src.config import Config
+from src.core.trading_calendar import get_market_now
+from src.repositories.portfolio_repo import PortfolioBusyError, PortfolioRepository
+from src.services.portfolio_service import _AvgState, PortfolioConflictError, PortfolioOversellError, PortfolioService
+from src.storage import DatabaseManager, PortfolioDailySnapshot, PortfolioPosition, PortfolioPositionLot, PortfolioTrade, StockDaily
+
+
+class PortfolioServiceTestCase(unittest.TestCase):
+    """Portfolio service replay tests for FIFO/AVG and corporate actions."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.env_path = Path(self.temp_dir.name) / ".env"
+        self.db_path = Path(self.temp_dir.name) / "portfolio_test.db"
+        self.env_path.write_text(
+            "\n".join(
+                [
+                    "STOCK_LIST=600519",
+                    "GEMINI_API_KEY=test",
+                    "ADMIN_AUTH_ENABLED=false",
+                    f"DATABASE_PATH={self.db_path}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        os.environ["ENV_FILE"] = str(self.env_path)
+        os.environ["DATABASE_PATH"] = str(self.db_path)
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+
+        self.db = DatabaseManager.get_instance()
+        self.service = PortfolioService()
+
+    def tearDown(self) -> None:
+        DatabaseManager.reset_instance()
+        Config.reset_instance()
+        os.environ.pop("ENV_FILE", None)
+        os.environ.pop("DATABASE_PATH", None)
+        self.temp_dir.cleanup()
+
+    def _save_close(self, symbol: str, on_date: date, close: float) -> None:
+        df = pd.DataFrame(
+            [
+                {
+                    "date": on_date,
+                    "open": close,
+                    "high": close,
+                    "low": close,
+                    "close": close,
+                    "volume": 1.0,
+                    "amount": close,
+                    "pct_chg": 0.0,
+                }
+            ]
+        )
+        self.db.save_daily_data(df, code=symbol, data_source="unit-test")
+
+    def _create_account_with_position(
+        self,
+        *,
+        market: str,
+        currency: str,
+        symbol: str,
+        quantity: float = 10.0,
+        price: float = 100.0,
+        close: Optional[float] = None,
+        close_date: Optional[date] = None,
+    ) -> int:
+        account = self.service.create_account(name=f"{market}-account", broker="Demo", market=market, base_currency=currency)
+        aid = account["id"]
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=100000,
+            currency=currency,
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol=symbol,
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=quantity,
+            price=price,
+            market=market,
+            currency=currency,
+        )
+        if close is not None:
+            self._save_close(self.service._normalize_symbol(symbol), close_date or date(2026, 1, 3), close)
+        return aid
+
+    def test_broker_cost_reference_is_separate_from_ledger_and_account_scoped(self):
+        from api.v1.schemas.portfolio import PortfolioSnapshotResponse
+
+        day = date(2026, 1, 3)
+        symbol = "600410"
+        accounts = [self._create_account_with_position(market="cn", currency="CNY", symbol=symbol,
+                    quantity=100, price=p, close=20.90) for p in (18, 19)]
+        before = {method: self.service.get_portfolio_snapshot(as_of=day, cost_method=method)
+                  for method in ("fifo", "avg")}
+        self.service.save_broker_cost_reference(account_id=accounts[0], symbol=symbol, as_of=day,
+                                                quantity=100, unit_cost=18.033, total_cost=1803.32)
+        for method in before:
+            snapshot = self.service.get_portfolio_snapshot(as_of=day, cost_method=method)
+            parsed = PortfolioSnapshotResponse.model_validate(snapshot)
+            ref = parsed.accounts[0].positions[0].broker_cost_reference
+            self.assertEqual((ref.as_of, ref.unit_cost, ref.total_cost, ref.currency),
+                             ("2026-01-03", 18.033, 1803.32, "CNY"))
+            self.assertAlmostEqual(ref.unrealized_pnl, 286.68)
+            self.assertAlmostEqual(ref.unrealized_pnl_pct, 286.68 / 1803.32 * 100)
+            self.assertIsNone(parsed.accounts[1].positions[0].broker_cost_reference)
+            snapshot["accounts"][0]["positions"][0].pop("broker_cost_reference")
+            self.assertEqual(snapshot, before[method])
+        earlier = self.service.get_portfolio_snapshot(as_of=day - timedelta(days=1), account_id=accounts[0])
+        self.assertFalse(earlier["accounts"][0]["positions"][0].get("broker_cost_reference"))
+
+    def test_broker_cost_reference_invalidated_by_equal_quantity_changes_or_late_edits(self):
+        from src.storage import PortfolioTrade
+
+        day = date(2026, 1, 5)
+        symbol = "600410"
+        aid = self._create_account_with_position(market="cn", currency="CNY", symbol=symbol, quantity=100)
+        params = dict(account_id=aid, symbol=symbol, as_of=day, quantity=100, unit_cost=29, total_cost=2900)
+
+        def current(on_date=day):
+            result = self.service.get_portfolio_snapshot(account_id=aid, as_of=on_date, read_only=True)
+            position = next(row for row in result["accounts"][0]["positions"] if row["symbol"] == symbol)
+            return position.get("broker_cost_reference")
+
+        for delta in (0, -1):
+            self.service.save_broker_cost_reference(**params)
+            for side in ("sell", "buy"):
+                self.service.record_trade(account_id=aid, symbol=symbol, trade_date=day + timedelta(days=delta),
+                                          side=side, quantity=10, price=30)
+            self.assertIsNone(current())
+        self.service.save_broker_cost_reference(**params)
+        self.service.record_cash_ledger(account_id=aid, event_date=day, direction="in", amount=25)
+        self.service.record_trade(account_id=aid, symbol="600001", trade_date=day, side="buy", quantity=2, price=5)
+        self.assertIsNotNone(current())
+        self.service.record_corporate_action(account_id=aid, symbol=symbol, effective_date=day + timedelta(days=1),
+                                            action_type="cash_dividend", cash_dividend_per_share=0.8)
+        self.assertIsNotNone(current())
+        self.assertIsNone(current(day + timedelta(days=1)))
+        with self.db.session_scope() as session:
+            first_buy = session.scalar(select(PortfolioTrade).where(PortfolioTrade.account_id == aid).order_by(PortfolioTrade.id))
+            first_buy.fee = 6.5
+        self.assertIsNone(current())
+
+    def test_broker_cost_reference_uses_native_currency_and_price_availability(self):
+        day = date(2026, 1, 5)
+        aid = self.service.create_account(name="FX", broker="Demo", market="us", base_currency="CNY")["id"]
+        self.service.record_trade(account_id=aid, symbol="AAPL", trade_date=day, side="buy", quantity=10, price=15)
+        self.service.repo.save_fx_rate(from_currency="USD", to_currency="CNY", rate_date=day, rate=7)
+        params = dict(account_id=aid, symbol="AAPL", as_of=day, quantity=10, unit_cost=14, total_cost=140)
+        with self.assertRaises(ValueError):
+            self.service.save_broker_cost_reference(**{**params, "quantity": 20})
+        self.service.save_broker_cost_reference(**params)
+
+        def position():
+            return self.service.get_portfolio_snapshot(as_of=day, read_only=True)["accounts"][0]["positions"][0]
+
+        self.assertIsNone(position()["broker_cost_reference"]["unrealized_pnl"])
+        self.assertIsNone(position()["broker_cost_reference"]["unrealized_pnl_pct"])
+        self._save_close("AAPL", day, 16)
+        quoted = position()
+        self.assertEqual(quoted["market_value_base"], 1120)
+        self.assertEqual(quoted["broker_cost_reference"]["currency"], "USD")
+        self.assertEqual(quoted["broker_cost_reference"]["unrealized_pnl"], 20)
+        with self.assertRaises(RuntimeError):
+            with self.service.repo.portfolio_write_session() as session:
+                self.service.save_broker_cost_reference(**{**params, "total_cost": 0}, session=session)
+                raise RuntimeError("roll back caller-owned transaction")
+        self.assertEqual(position()["broker_cost_reference"]["total_cost"], 140)
+        self.service.save_broker_cost_reference(**{**params, "total_cost": 0})
+        self.assertIsNone(position()["broker_cost_reference"]["unrealized_pnl_pct"])
+
+    def test_event_writes_reject_non_finite_numbers_before_persistence(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        cases = [
+            (self.service.record_trade, {
+                "symbol": "600519", "trade_date": date(2026, 1, 2),
+                "side": "buy", "quantity": 10, "price": 100,
+            }, ("quantity", "price", "fee", "tax")),
+            (self.service.record_cash_ledger, {
+                "event_date": date(2026, 1, 2), "direction": "in", "amount": 1000,
+            }, ("amount",)),
+            (self.service.record_corporate_action, {
+                "symbol": "600519", "effective_date": date(2026, 1, 2),
+                "action_type": "cash_dividend", "cash_dividend_per_share": 0,
+            }, ("cash_dividend_per_share", "split_ratio")),
+            (self.service.record_corporate_action, {
+                "symbol": "600519", "effective_date": date(2026, 1, 2),
+                "action_type": "split_adjustment", "split_ratio": 2,
+            }, ("split_ratio", "cash_dividend_per_share")),
+        ]
+        for write, payload, fields in cases:
+            for field in fields:
+                for value in (float("inf"), float("-inf"), float("nan")):
+                    with self.subTest(write=write.__name__, field=field, value=value):
+                        with self.assertRaisesRegex(ValueError, f"{field} must be finite"):
+                            write(account_id=aid, **{**payload, field: value})
+        self.assertEqual(self.service.list_trade_events(account_id=aid)["total"], 0)
+        self.assertEqual(self.service.list_cash_ledger_events(account_id=aid)["total"], 0)
+        self.assertEqual(self.service.list_corporate_action_events(account_id=aid)["total"], 0)
+        # Zero fees/dividends and omitted optional fields remain valid.
+        for write, payload, _ in cases:
+            write(account_id=aid, **payload)
+        self.assertEqual(self.service.list_trade_events(account_id=aid)["total"], 1)
+        self.assertEqual(self.service.list_cash_ledger_events(account_id=aid)["total"], 1)
+        self.assertEqual(self.service.list_corporate_action_events(account_id=aid)["total"], 2)
+
+    def test_current_snapshot_uses_realtime_price_when_close_missing(self) -> None:
+        today = get_market_now("cn").date()
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=today,
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+
+        with patch(
+            "data_provider.base.DataFetcherManager.get_realtime_quote",
+            return_value=SimpleNamespace(price=125.0, source="unit-test", quote_date=today.isoformat()),
+        ):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=today, cost_method="fifo")
+
+        pos = snapshot["accounts"][0]["positions"][0]
+        self.assertAlmostEqual(pos["last_price"], 125.0, places=6)
+        self.assertAlmostEqual(pos["market_value_base"], 1250.0, places=6)
+        self.assertAlmostEqual(pos["unrealized_pnl_base"], 250.0, places=6)
+        self.assertEqual(pos["price_source"], "realtime_quote")
+        self.assertEqual(pos["price_provider"], "unit-test")
+        self.assertTrue(pos["price_available"])
+
+    def test_current_snapshot_prefers_realtime_price_over_stale_close(self) -> None:
+        today = get_market_now("cn").date()
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=today,
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", today - timedelta(days=1), 110.0)
+
+        with patch(
+            "data_provider.base.DataFetcherManager.get_realtime_quote",
+            return_value=SimpleNamespace(price=125.0, source="unit-test", quote_date=today.isoformat()),
+        ):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=today, cost_method="fifo")
+
+        pos = snapshot["accounts"][0]["positions"][0]
+        self.assertAlmostEqual(pos["last_price"], 125.0, places=6)
+        self.assertAlmostEqual(pos["market_value_base"], 1250.0, places=6)
+        self.assertAlmostEqual(pos["unrealized_pnl_base"], 250.0, places=6)
+        self.assertEqual(pos["price_source"], "realtime_quote")
+        self.assertEqual(pos["price_provider"], "unit-test")
+        self.assertEqual(pos["price_date"], today.isoformat())
+        self.assertFalse(pos["price_stale"])
+        self.assertTrue(pos["price_available"])
+
+    def test_current_snapshot_prefers_realtime_price_over_same_day_close(self) -> None:
+        today = get_market_now("cn").date()
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=today,
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", today, 118.0)
+
+        with patch(
+            "data_provider.base.DataFetcherManager.get_realtime_quote",
+            return_value=SimpleNamespace(price=125.0, source="unit-test", quote_date=today.isoformat()),
+        ):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=today, cost_method="fifo")
+
+        pos = snapshot["accounts"][0]["positions"][0]
+        self.assertAlmostEqual(pos["last_price"], 125.0, places=6)
+        self.assertAlmostEqual(pos["market_value_base"], 1250.0, places=6)
+        self.assertAlmostEqual(pos["unrealized_pnl_base"], 250.0, places=6)
+        self.assertEqual(pos["price_source"], "realtime_quote")
+        self.assertEqual(pos["price_provider"], "unit-test")
+        self.assertEqual(pos["price_date"], today.isoformat())
+        self.assertFalse(pos["price_stale"])
+        self.assertTrue(pos["price_available"])
+
+    def test_current_snapshot_falls_back_to_close_when_realtime_unavailable(self) -> None:
+        today = get_market_now("cn").date()
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=today,
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", today, 118.0)
+
+        with patch.object(
+            PortfolioService,
+            "_fetch_realtime_position_price",
+            return_value=None,
+        ):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=today, cost_method="fifo")
+
+        pos = snapshot["accounts"][0]["positions"][0]
+        self.assertAlmostEqual(pos["last_price"], 118.0, places=6)
+        self.assertAlmostEqual(pos["market_value_base"], 1180.0, places=6)
+        self.assertAlmostEqual(pos["unrealized_pnl_base"], 180.0, places=6)
+        self.assertEqual(pos["price_source"], "history_close")
+        self.assertTrue(pos["price_available"])
+
+    def test_current_snapshot_can_skip_realtime_quote_for_fast_load(self) -> None:
+        today = get_market_now("cn").date()
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=today,
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", today - timedelta(days=1), 118.0)
+
+        with patch.object(
+            PortfolioService,
+            "_fetch_realtime_position_price",
+            side_effect=AssertionError("fast portfolio snapshot should not fetch realtime quote"),
+        ):
+            snapshot = self.service.get_portfolio_snapshot(
+                account_id=aid,
+                as_of=today,
+                cost_method="fifo",
+                include_realtime=False,
+            )
+
+        pos = snapshot["accounts"][0]["positions"][0]
+        self.assertAlmostEqual(pos["last_price"], 118.0, places=6)
+        self.assertEqual(pos["price_source"], "history_close")
+        self.assertEqual(pos["price_date"], (today - timedelta(days=1)).isoformat())
+        self.assertTrue(pos["price_stale"])
+        self.assertTrue(pos["price_available"])
+
+    def test_current_snapshot_does_not_serialize_non_bulk_realtime_prefetch(self) -> None:
+        today = get_market_now("cn").date()
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        for symbol in ["600519", "000001", "300750"]:
+            self.service.record_trade(
+                account_id=aid,
+                symbol=symbol,
+                trade_date=today,
+                side="buy",
+                quantity=10,
+                price=100,
+                market="cn",
+                currency="CNY",
+            )
+
+        fetch_state = {"active": 0, "max_active": 0}
+        lock = threading.Lock()
+        release = threading.Event()
+        called_symbols: list[str] = []
+        manager_instances: list[object] = []
+
+        class FakeDataFetcherManager:
+            def __init__(self) -> None:
+                self._fetcher_call_lock = threading.Lock()
+                manager_instances.append(self)
+
+            def get_realtime_quote(self, symbol: str, log_final_failure: bool = True) -> SimpleNamespace:
+                del log_final_failure
+                with self._fetcher_call_lock:
+                    with lock:
+                        called_symbols.append(symbol)
+                        fetch_state["active"] += 1
+                        fetch_state["max_active"] = max(fetch_state["max_active"], fetch_state["active"])
+                        if fetch_state["active"] >= 2:
+                            release.set()
+                    release.wait(timeout=1.0)
+                    with lock:
+                        fetch_state["active"] -= 1
+                    return SimpleNamespace(price=125.0, source="unit-test")
+
+        with patch("data_provider.base.DataFetcherManager", new=FakeDataFetcherManager):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=today, cost_method="fifo")
+
+        positions = snapshot["accounts"][0]["positions"]
+        self.assertEqual(len(positions), 3)
+        self.assertEqual(set(called_symbols), {position["symbol"] for position in positions})
+        self.assertGreaterEqual(len(manager_instances), 2)
+        self.assertGreaterEqual(fetch_state["max_active"], 2)
+        self.assertTrue(all(position["price_source"] == "realtime_quote" for position in positions))
+        self.assertTrue(all(position["price_provider"] == "unit-test" for position in positions))
+
+    def test_current_snapshot_does_not_serialize_when_bulk_prefetch_cache_misses(self) -> None:
+        """Bulk-prefetch path must not share a fetcher manager across workers.
+
+        Reproduces the #1803 regression where ``prefetch_realtime_quotes`` reports a
+        full-count result but per-symbol ``get_realtime_quote`` still issues a live
+        fetch (mixed markets / cache miss). Each worker must create its own manager
+        so manager-owned per-fetcher locks do not re-serialize the requests.
+        """
+
+        today = get_market_now("cn").date()
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        symbols = ["600519", "000001", "300750", "601318", "002594", "600036"]
+        for symbol in symbols:
+            self.service.record_trade(
+                account_id=aid,
+                symbol=symbol,
+                trade_date=today,
+                side="buy",
+                quantity=10,
+                price=100,
+                market="cn",
+                currency="CNY",
+            )
+
+        fetch_state = {"active": 0, "max_active": 0}
+        lock = threading.Lock()
+        release = threading.Event()
+        manager_instances: list[object] = []
+        prefetch_calls: list[list[str]] = []
+
+        class FakeDataFetcherManager:
+            def __init__(self) -> None:
+                # Per-instance lock mirrors DataFetcherManager._call_fetcher_method,
+                # which serializes per-fetcher access through manager-owned locks.
+                self._fetcher_call_lock = threading.Lock()
+                manager_instances.append(self)
+
+            def prefetch_realtime_quotes(self, stock_codes: list) -> int:
+                prefetch_calls.append(list(stock_codes))
+                # Report a full-count bulk prefetch, simulating the optimistic
+                # "cache fully filled" signal the previous implementation trusted.
+                return len(stock_codes)
+
+            def get_realtime_quote(self, symbol: str, log_final_failure: bool = True) -> SimpleNamespace:
+                del log_final_failure
+                with self._fetcher_call_lock:
+                    with lock:
+                        fetch_state["active"] += 1
+                        fetch_state["max_active"] = max(fetch_state["max_active"], fetch_state["active"])
+                        if fetch_state["active"] >= 2:
+                            release.set()
+                    release.wait(timeout=2.0)
+                    with lock:
+                        fetch_state["active"] -= 1
+                    return SimpleNamespace(price=125.0, source="unit-test")
+
+        with patch("data_provider.base.DataFetcherManager", new=FakeDataFetcherManager):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=today, cost_method="fifo")
+
+        positions = snapshot["accounts"][0]["positions"]
+        self.assertEqual(len(positions), len(symbols))
+        # Bulk prefetch path must still be exercised for large batches.
+        self.assertEqual(len(prefetch_calls), 1)
+        self.assertEqual(len(prefetch_calls[0]), len(symbols))
+        # One manager warmed the cache; each per-symbol worker created its own.
+        self.assertGreaterEqual(len(manager_instances), len(symbols) + 1)
+        # Per-worker independent managers must allow real concurrency even when
+        # the bulk prefetch claims a full cache fill.
+        self.assertGreaterEqual(fetch_state["max_active"], 2)
+        self.assertTrue(all(position["price_source"] == "realtime_quote" for position in positions))
+        self.assertTrue(all(position["price_provider"] == "unit-test" for position in positions))
+
+    def test_historical_snapshot_marks_missing_price_without_cost_fallback(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+
+        with patch.object(
+            PortfolioService,
+            "_fetch_realtime_position_price",
+            side_effect=AssertionError("historical snapshot should not fetch realtime quote"),
+        ):
+            snapshot = self.service.get_portfolio_snapshot(
+                account_id=aid,
+                as_of=date(2026, 1, 2),
+                cost_method="fifo",
+            )
+
+        pos = snapshot["accounts"][0]["positions"][0]
+        self.assertEqual(pos["last_price"], 0.0)
+        self.assertEqual(pos["market_value_base"], 0.0)
+        self.assertEqual(pos["unrealized_pnl_base"], 0.0)
+        self.assertEqual(pos["price_source"], "missing")
+        self.assertFalse(pos["price_available"])
+        self.assertTrue(pos["price_stale"])
+        self.assertEqual(snapshot["accounts"][0]["total_market_value"], 0.0)
+        self.assertEqual(snapshot["accounts"][0]["unrealized_pnl"], 0.0)
+
+    def test_snapshot_prices_legacy_symbol_from_latest_matching_exchange_bar(self) -> None:
+        aid = self._create_account_with_position(
+            market="cn", currency="CNY", symbol="000530", quantity=1000, price=6,
+        )
+        with self.db.get_session() as session:
+            for code, canonical_id, day, price in [
+                ("000530", None, 2, 5.0),
+                ("SZ000530", "sz000530", 3, 6.18),
+                ("000530.SZ", None, 4, 6.25),
+                ("000530.KS", "000530.KS", 5, 900.0),
+                ("000530", "sh000530", 5, 800.0),
+                ("SH000530", None, 6, 700.0),
+                ("SZ000530", "sz000530", 7, 0.0),
+            ]:
+                session.add(StockDaily(code=code, canonical_id=canonical_id, date=date(2026, 1, day), close=price))
+            session.commit()
+
+        for day, last_price, market_value in [(3, 6.18, 6180), (7, 6.25, 6250)]:
+            with self.subTest(day=day):
+                snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, day))
+                pos = snapshot["accounts"][0]["positions"][0]
+                self.assertEqual(pos["last_price"], last_price)
+                self.assertEqual(snapshot["total_market_value"], market_value)
+                self.assertEqual(snapshot["data_quality"], "ok")
+
+    def test_current_snapshot_preserves_quote_trading_date_and_prefers_newer_close(self) -> None:
+        today = get_market_now("cn").date()
+        quote_day = today - timedelta(days=2)
+        aid = self._create_account_with_position(market="cn", currency="CNY", symbol="000530")
+        quote = SimpleNamespace(
+            source="tencent", price=12.0, market="cn", is_stale=True,
+            provider_timestamp=f"{quote_day}T07:00:00+00:00", fetched_at=f"{today}T07:00:00+00:00",
+        )
+        with patch("data_provider.base.DataFetcherManager.get_realtime_quote", return_value=quote):
+            first = self.service.get_portfolio_snapshot(account_id=aid, as_of=today)["accounts"][0]["positions"][0]
+            self.assertEqual(first["price_date"], quote_day.isoformat())
+            self.assertTrue(first["price_stale"])
+            self.assertEqual(first["last_price"], 12.0)
+            self._save_close("000530", today - timedelta(days=1), 14.0)
+            second = self.service.get_portfolio_snapshot(account_id=aid, as_of=today)["accounts"][0]["positions"][0]
+            self.assertEqual(second["price_source"], "history_close")
+            self.assertEqual(second["last_price"], 14.0)
+
+    def test_missing_quote_timestamp_never_makes_a_price_fresh(self) -> None:
+        today = get_market_now("cn").date()
+        aid = self._create_account_with_position(market="cn", currency="CNY", symbol="000530")
+        quote = SimpleNamespace(price=12.0, source="tencent", fetched_at=today.isoformat())
+        with patch("data_provider.base.DataFetcherManager.get_realtime_quote", return_value=quote):
+            pos = self.service.get_portfolio_snapshot(account_id=aid, as_of=today)["accounts"][0]["positions"][0]
+            self.assertIsNone(pos["price_date"])
+            self.assertTrue(pos["price_stale"])
+
+    def test_numeric_holding_uses_its_ledger_market_when_prices_collide(self) -> None:
+        cn = self._create_account_with_position(market="cn", currency="CNY", symbol="005930")
+        kr = self._create_account_with_position(market="kr", currency="KRW", symbol="005930")
+        with self.db.get_session() as session:
+            session.add_all([
+                StockDaily(code="SZ005930", canonical_id="sz005930", date=date(2026, 1, 3), close=7),
+                StockDaily(code="005930.KS", canonical_id=None, date=date(2026, 1, 3), close=70000),
+                StockDaily(code="005930", canonical_id="sz005930", date=date(2026, 1, 4), close=8),
+            ])
+            session.commit()
+        for aid, price in [(cn, 8), (kr, 70000)]:
+            pos = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 4))["accounts"][0]["positions"][0]
+            self.assertEqual(pos["last_price"], price)
+
+        def get_quote(symbol, **kwargs):
+            price = {"005930.KS": 72000, "005930": 9}[symbol]
+            return SimpleNamespace(price=price, source="unit-test", quote_date=get_market_now("kr").date().isoformat())
+
+        with patch("data_provider.base.DataFetcherManager.get_realtime_quote", side_effect=get_quote):
+            pos = self.service.get_portfolio_snapshot(account_id=kr)["accounts"][0]["positions"][0]
+            self.assertEqual(pos["last_price"], 72000)
+
+    def test_current_cn_snapshot_uses_exchange_date_when_host_is_a_day_behind(self) -> None:
+        aid = self._create_account_with_position(market="cn", currency="CNY", symbol="000530")
+        cn_day = date.today() + timedelta(days=1)
+        market_now = datetime.combine(cn_day, datetime.min.time())
+        quote = SimpleNamespace(price=12.0, source="tencent", quote_date=cn_day.isoformat())
+        with patch("src.services.portfolio_service.get_market_now", return_value=market_now), patch(
+            "data_provider.base.DataFetcherManager.get_realtime_quote", return_value=quote,
+        ):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid)
+            self.assertEqual(snapshot["as_of"], cn_day.isoformat())
+            pos = snapshot["accounts"][0]["positions"][0]
+            self.assertEqual(pos["price_date"], cn_day.isoformat())
+            self.assertFalse(pos["price_stale"])
+
+    def test_implicit_snapshot_keeps_each_accounts_local_ledger_cutoff(self) -> None:
+        us_day = date.today()
+        cn_day = us_day + timedelta(days=1)
+        cn = self._create_account_with_position(market="cn", currency="CNY", symbol="000530")
+        us = self._create_account_with_position(market="us", currency="USD", symbol="AAPL")
+        self.service.record_trade(account_id=us, symbol="AAPL", trade_date=cn_day, side="buy", quantity=5, price=10)
+        dates = {"cn": cn_day, "us": us_day}
+        with patch("src.services.portfolio_service.get_market_now", side_effect=lambda market: datetime.combine(
+            dates[market], datetime.min.time(),
+        )):
+            implicit = self.service.get_portfolio_snapshot(include_realtime=False)
+            accounts = {a["account_id"]: a for a in implicit["accounts"]}
+            self.assertEqual(accounts[cn]["as_of"], cn_day.isoformat())
+            self.assertEqual(accounts[us]["as_of"], us_day.isoformat())
+            self.assertEqual(accounts[us]["positions"][0]["quantity"], 10)
+            with patch.object(PortfolioService, "_fetch_realtime_position_price", side_effect=AssertionError):
+                historical = self.service.get_portfolio_snapshot(account_id=cn, as_of=us_day)
+                self.assertEqual(historical["as_of"], us_day.isoformat())
+
+    def test_undated_non_tencent_quote_is_available_without_claiming_a_trading_date(self) -> None:
+        aid = self._create_account_with_position(market="us", currency="USD", symbol="AAPL")
+        self._save_close("AAPL", date.today() - timedelta(days=5), 150)
+        with patch("data_provider.base.DataFetcherManager.get_realtime_quote", return_value=SimpleNamespace(
+            price=170, source="finnhub", market="us", is_stale=None,
+        )):
+            pos = self.service.get_portfolio_snapshot(account_id=aid)["accounts"][0]["positions"][0]
+            self.assertEqual(pos["last_price"], 170)
+            self.assertIsNone(pos["price_date"])
+            self.assertFalse(pos["price_stale"])
+
+    def test_legacy_us_suffix_with_stored_parser_id_prices_bare_holding(self) -> None:
+        aid = self._create_account_with_position(market="us", currency="USD", symbol="AAPL")
+        self._save_close("AAPL.US", date(2026, 1, 3), 170.0)
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3))
+        self.assertEqual(snapshot["accounts"][0]["positions"][0]["last_price"], 170.0)
+
+    def test_snapshot_fifo_vs_avg_on_partial_sell(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=100000,
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=100,
+            price=10,
+            fee=10,
+            tax=0,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 3),
+            side="buy",
+            quantity=100,
+            price=20,
+            fee=10,
+            tax=0,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 4),
+            side="sell",
+            quantity=150,
+            price=30,
+            fee=10,
+            tax=5,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 5), 25)
+
+        fifo = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="fifo")
+        avg = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="avg")
+
+        fifo_acc = fifo["accounts"][0]
+        avg_acc = avg["accounts"][0]
+        self.assertAlmostEqual(fifo_acc["total_equity"], avg_acc["total_equity"], places=6)
+
+        self.assertAlmostEqual(fifo_acc["realized_pnl"], 2470.0, places=6)
+        self.assertAlmostEqual(avg_acc["realized_pnl"], 2220.0, places=6)
+        self.assertAlmostEqual(fifo_acc["unrealized_pnl"], 245.0, places=6)
+        self.assertAlmostEqual(avg_acc["unrealized_pnl"], 495.0, places=6)
+
+        self.assertEqual(len(fifo_acc["positions"]), 1)
+        self.assertEqual(len(avg_acc["positions"]), 1)
+        self.assertAlmostEqual(fifo_acc["positions"][0]["quantity"], 50.0, places=6)
+        self.assertAlmostEqual(avg_acc["positions"][0]["quantity"], 50.0, places=6)
+
+    def test_snapshot_position_price_metadata_uses_backend_values_for_cn_hk_us(self) -> None:
+        for market, currency, symbol, close, expected_symbol in [
+            ("cn", "CNY", "600519", 12.5, "600519"),
+            ("hk", "HKD", "hk700", 420.0, "HK00700"),
+            ("us", "USD", "aapl", 210.0, "AAPL"),
+        ]:
+            with self.subTest(market=market):
+                aid = self._create_account_with_position(market=market, currency=currency, symbol=symbol, close=close)
+                position = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")["accounts"][0]["positions"][0]
+
+                self.assertEqual(position["symbol"], expected_symbol)
+                self.assertEqual(position["price_source"], "history_close")
+                self.assertEqual(position["price_date"], "2026-01-03")
+                self.assertFalse(position["price_stale"])
+                self.assertTrue(position["price_available"])
+                self.assertAlmostEqual(position["last_price"], close, places=6)
+                self.assertAlmostEqual(position["market_value_base"], close * 10, places=6)
+                self.assertAlmostEqual(position["unrealized_pnl_base"], close * 10 - 1000, places=6)
+                self.assertAlmostEqual(position["unrealized_pnl_pct"], (close * 10 - 1000) / 1000 * 100, places=6)
+                self.assertEqual(position["data_quality"], "ok")
+                self.assertEqual(position["limitations"], [])
+
+    def test_jp_kr_portfolio_snapshot_marks_partial_valuation_boundaries(self) -> None:
+        for market, currency, symbol, close in [
+            ("jp", "JPY", "7203.T", 3000.0),
+            ("kr", "KRW", "005930.KS", 70000.0),
+        ]:
+            with self.subTest(market=market):
+                aid = self._create_account_with_position(
+                    market=market,
+                    currency=currency,
+                    symbol=symbol,
+                    close=close,
+                )
+
+                snapshot = self.service.get_portfolio_snapshot(
+                    account_id=aid,
+                    as_of=date(2026, 1, 3),
+                    cost_method="fifo",
+                )
+                account = snapshot["accounts"][0]
+                position = account["positions"][0]
+
+                self.assertEqual(account["market"], market)
+                self.assertEqual(account["base_currency"], currency)
+                self.assertEqual(account["data_quality"], "partial")
+                self.assertEqual(
+                    account["limitations"],
+                    [
+                        "realtime_quote_best_effort",
+                        "fx_and_cost_basis_partial",
+                        "sector_and_risk_metrics_limited",
+                    ],
+                )
+                self.assertEqual(position["symbol"], symbol)
+                self.assertEqual(position["data_quality"], "partial")
+                self.assertIn("fx_and_cost_basis_partial", position["limitations"])
+
+    def test_aggregate_snapshot_marks_partial_when_any_account_has_limitations(self) -> None:
+        self._create_account_with_position(
+            market="cn",
+            currency="CNY",
+            symbol="600519",
+            close=120.0,
+        )
+        self._create_account_with_position(
+            market="jp",
+            currency="JPY",
+            symbol="7203.T",
+            close=3000.0,
+        )
+
+        snapshot = self.service.get_portfolio_snapshot(
+            as_of=date(2026, 1, 3),
+            cost_method="fifo",
+        )
+
+        self.assertEqual(snapshot["account_count"], 2)
+        self.assertEqual(snapshot["data_quality"], "partial")
+        self.assertEqual(
+            snapshot["limitations"],
+            [
+                "realtime_quote_best_effort",
+                "fx_and_cost_basis_partial",
+                "sector_and_risk_metrics_limited",
+            ],
+        )
+
+    def test_snapshot_marks_stale_close_and_missing_price(self) -> None:
+        aid = self._create_account_with_position(
+            market="cn",
+            currency="CNY",
+            symbol="600519",
+            close=110,
+            close_date=date(2026, 1, 2),
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="000001",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=5,
+            price=20,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 2), 110)
+
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+        positions = {item["symbol"]: item for item in snapshot["accounts"][0]["positions"]}
+
+        stale_close = positions["600519"]
+        self.assertEqual(stale_close["price_source"], "history_close")
+        self.assertEqual(stale_close["price_date"], "2026-01-02")
+        self.assertTrue(stale_close["price_stale"])
+        self.assertTrue(stale_close["price_available"])
+        self.assertAlmostEqual(stale_close["last_price"], 110.0, places=6)
+        self.assertAlmostEqual(stale_close["unrealized_pnl_pct"], 10.0, places=6)
+
+        missing = positions["000001"]
+        self.assertEqual(missing["price_source"], "missing")
+        self.assertIsNone(missing["price_date"])
+        self.assertTrue(missing["price_stale"])
+        self.assertFalse(missing["price_available"])
+        self.assertAlmostEqual(missing["last_price"], 0.0, places=6)
+        self.assertAlmostEqual(missing["market_value_base"], 0.0, places=6)
+        self.assertAlmostEqual(missing["unrealized_pnl_base"], 0.0, places=6)
+        self.assertIsNone(missing["unrealized_pnl_pct"])
+        self.assertEqual(missing["total_cost"], 100.0)
+        for record in (missing, snapshot["accounts"][0], snapshot):
+            self.assertEqual(record["data_quality"], "partial")
+            self.assertIn("missing_position_price", record["limitations"])
+        self.assertEqual(snapshot["unrealized_pnl"], 100.0)
+        self.assertEqual(snapshot["total_market_value"], 1100.0)
+
+    def test_build_positions_handles_zero_cost_without_division(self) -> None:
+        account = SimpleNamespace(base_currency="CNY")
+
+        positions, _, _, _, _ = self.service._build_positions(
+            account=account,
+            as_of_date=date(2026, 1, 3),
+            cost_method="avg",
+            fifo_lots={},
+            avg_state={("AAPL", "us", "USD"): _AvgState(quantity=10.0, total_cost=0.0)},
+        )
+
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(positions[0]["price_source"], "missing")
+        self.assertIsNone(positions[0]["unrealized_pnl_pct"])
+        self.assertAlmostEqual(positions[0]["last_price"], 0.0, places=6)
+
+    def test_symbol_filter_matches_legacy_prefix_suffix_variants(self) -> None:
+        account = self.service.create_account(name="Legacy", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        for symbol in ["600519", "SH600519", "600519.SH", "600519.SS"]:
+            self.service.repo.add_trade(
+                account_id=aid,
+                trade_uid=None,
+                symbol=symbol,
+                market="cn",
+                currency="CNY",
+                trade_date=date(2026, 1, 2),
+                side="buy",
+                quantity=1,
+                price=10,
+                fee=0,
+                tax=0,
+            )
+
+        rows = self.service.list_trade_events(account_id=aid, symbol="600519", page=1, page_size=20)["items"]
+        self.assertEqual({row["symbol"] for row in rows}, {"600519", "SH600519", "600519.SH", "600519.SS"})
+
+    def test_symbol_filter_matches_legacy_hk_variants(self) -> None:
+        account = self.service.create_account(name="Legacy HK", broker="Demo", market="hk", base_currency="HKD")
+        aid = account["id"]
+        for symbol in ["HK00700", "HK700", "00700.HK", "700.HK"]:
+            self.service.repo.add_trade(
+                account_id=aid,
+                trade_uid=None,
+                symbol=symbol,
+                market="hk",
+                currency="HKD",
+                trade_date=date(2026, 1, 2),
+                side="buy",
+                quantity=1,
+                price=10,
+                fee=0,
+                tax=0,
+            )
+
+        rows = self.service.list_trade_events(account_id=aid, symbol="HK00700", page=1, page_size=20)["items"]
+        self.assertEqual({row["symbol"] for row in rows}, {"HK00700", "HK700", "00700.HK", "700.HK"})
+
+    def test_explicit_exchange_symbol_filter_does_not_match_other_exchanges(self) -> None:
+        account = self.service.create_account(name="Mixed", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        for symbol in ["SH000001", "SZ000001", "000001.SH", "000001.SZ"]:
+            self.service.repo.add_trade(
+                account_id=aid,
+                trade_uid=None,
+                symbol=symbol,
+                market="cn",
+                currency="CNY",
+                trade_date=date(2026, 1, 2),
+                side="buy",
+                quantity=1,
+                price=10,
+                fee=0,
+                tax=0,
+            )
+
+        rows = self.service.list_trade_events(account_id=aid, symbol="SH000001", page=1, page_size=20)["items"]
+        self.assertEqual({row["symbol"] for row in rows}, {"SH000001", "000001.SH"})
+
+    def test_explicit_exchange_symbols_are_preserved_in_position_snapshot_and_validation(self) -> None:
+        account = self.service.create_account(name="Explicit", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=10000,
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="SH000001",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=1,
+            price=10,
+            currency="CNY",
+            market="cn",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="000001.SZ",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=1,
+            price=10,
+            currency="CNY",
+            market="cn",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="BJ920748",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=1,
+            price=10,
+            currency="CNY",
+            market="cn",
+        )
+
+        sh_trades = self.service.list_trade_events(account_id=aid, symbol="SH000001", page=1, page_size=20)["items"]
+        sz_trades = self.service.list_trade_events(account_id=aid, symbol="000001.SZ", page=1, page_size=20)["items"]
+        bj_trades = self.service.list_trade_events(account_id=aid, symbol="BJ920748", page=1, page_size=20)["items"]
+        self.assertEqual(sh_trades[0]["symbol"], "SH000001")
+        self.assertEqual(sz_trades[0]["symbol"], "000001.SZ")
+        self.assertEqual(bj_trades[0]["symbol"], "BJ920748")
+
+        snapshot = self.service.get_portfolio_snapshot(
+            account_id=aid,
+            as_of=date(2026, 1, 4),
+            cost_method="fifo",
+        )
+        symbols = {item["symbol"] for item in snapshot["accounts"][0]["positions"]}
+        self.assertEqual(symbols, {"SH000001", "SZ000001", "BJ920748"})
+
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_trade(
+                account_id=aid,
+                symbol="SZ000001",
+                trade_date=date(2026, 1, 5),
+                side="sell",
+                quantity=2,
+                price=10,
+                market="cn",
+                currency="CNY",
+            )
+
+    def test_corporate_actions_dividend_and_split(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=10000,
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=100,
+            price=10,
+            fee=0,
+            tax=0,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 3),
+            action_type="cash_dividend",
+            market="cn",
+            currency="CNY",
+            cash_dividend_per_share=1.0,
+        )
+        self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 4),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=2.0,
+        )
+        self._save_close("600519", date(2026, 1, 5), 6.0)
+
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="fifo")
+        acc = snapshot["accounts"][0]
+        pos = acc["positions"][0]
+
+        self.assertAlmostEqual(acc["total_cash"], 9100.0, places=6)
+        self.assertAlmostEqual(acc["total_market_value"], 1200.0, places=6)
+        self.assertAlmostEqual(acc["total_equity"], 10300.0, places=6)
+        self.assertAlmostEqual(pos["quantity"], 200.0, places=6)
+        self.assertAlmostEqual(pos["avg_cost"], 5.0, places=6)
+
+    def test_normalize_symbol_preserves_cn_exchange_prefix_and_suffix(self) -> None:
+        self.assertEqual(self.service._normalize_symbol("sh600519"), "SH600519")
+        self.assertEqual(self.service._normalize_symbol("600519.SH"), "SH600519")
+        self.assertEqual(self.service._normalize_symbol("SZ000001"), "SZ000001")
+        self.assertEqual(self.service._normalize_symbol("000001.SZ"), "SZ000001")
+
+    def test_explicit_exchange_position_valuation_uses_exchange_qualified_symbol(self) -> None:
+        account = self.service.create_account(name="Explicit Valuation", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=20000,
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="SH600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=1,
+            price=10,
+            currency="CNY",
+            market="cn",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="000001.SZ",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=2,
+            price=8,
+            currency="CNY",
+            market="cn",
+        )
+        self._save_close(self.service._normalize_symbol("SH600519"), date(2026, 1, 3), 12.0)
+        self._save_close(self.service._normalize_symbol("000001.SZ"), date(2026, 1, 3), 9.0)
+
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+        positions = {item["symbol"]: item for item in snapshot["accounts"][0]["positions"]}
+        self.assertEqual(set(positions), {"SH600519", "SZ000001"})
+        self.assertEqual(positions["SH600519"]["price_source"], "history_close")
+        self.assertAlmostEqual(positions["SH600519"]["last_price"], 12.0, places=6)
+        self.assertEqual(positions["SZ000001"]["price_source"], "history_close")
+        self.assertAlmostEqual(positions["SZ000001"]["last_price"], 9.0, places=6)
+
+    def test_same_day_dividend_processed_before_trade(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=2000,
+            currency="CNY",
+        )
+        self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 2),
+            action_type="cash_dividend",
+            market="cn",
+            currency="CNY",
+            cash_dividend_per_share=1.0,
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=100,
+            price=10,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 2), 10.0)
+
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+        acc = snapshot["accounts"][0]
+
+        self.assertAlmostEqual(acc["total_cash"], 1000.0, places=6)
+        self.assertAlmostEqual(acc["total_market_value"], 1000.0, places=6)
+        self.assertAlmostEqual(acc["total_equity"], 2000.0, places=6)
+
+    def test_same_day_split_processed_before_trade(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=2000,
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=100,
+            price=10,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 2),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=2.0,
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="sell",
+            quantity=100,
+            price=6,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 2), 6.0)
+
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+        acc = snapshot["accounts"][0]
+        pos = acc["positions"][0]
+
+        self.assertAlmostEqual(acc["realized_pnl"], 100.0, places=6)
+        self.assertAlmostEqual(acc["total_cash"], 1600.0, places=6)
+        self.assertAlmostEqual(pos["quantity"], 100.0, places=6)
+        self.assertAlmostEqual(pos["avg_cost"], 5.0, places=6)
+
+    def test_sell_oversell_rejected_before_write(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=10,
+            market="cn",
+            currency="CNY",
+        )
+
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_trade(
+                account_id=aid,
+                symbol="600519",
+                trade_date=date(2026, 1, 3),
+                side="sell",
+                quantity=20,
+                price=11,
+                market="cn",
+                currency="CNY",
+            )
+
+        trades = self.service.list_trade_events(account_id=aid, page=1, page_size=20)
+        self.assertEqual(len(trades["items"]), 1)
+        self.assertEqual(trades["items"][0]["side"], "buy")
+
+    def test_duplicate_full_close_sell_keeps_conflict_semantics(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=10,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="sell",
+            quantity=10,
+            price=11,
+            market="cn",
+            currency="CNY",
+            trade_uid="sell-full-close-1",
+        )
+
+        with self.assertRaises(PortfolioConflictError) as ctx:
+            self.service.record_trade(
+                account_id=aid,
+                symbol="600519",
+                trade_date=date(2026, 1, 2),
+                side="sell",
+                quantity=10,
+                price=11,
+                market="cn",
+                currency="CNY",
+                trade_uid="sell-full-close-1",
+            )
+
+        self.assertIn("Duplicate trade_uid", str(ctx.exception))
+
+    def test_backdated_trade_write_invalidates_future_cache(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=10000,
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 3),
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 3), 100.0)
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+
+        with self.db.get_session() as session:
+            snapshot_count = session.execute(
+                select(PortfolioDailySnapshot).where(PortfolioDailySnapshot.account_id == aid)
+            ).scalars().all()
+            position_count = session.execute(
+                select(PortfolioPosition).where(PortfolioPosition.account_id == aid)
+            ).scalars().all()
+            lot_count = session.execute(
+                select(PortfolioPositionLot).where(PortfolioPositionLot.account_id == aid)
+            ).scalars().all()
+        self.assertEqual(len(snapshot_count), 1)
+        self.assertEqual(len(position_count), 1)
+        self.assertEqual(len(lot_count), 1)
+
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=5,
+            price=80,
+            market="cn",
+            currency="CNY",
+        )
+
+        with self.db.get_session() as session:
+            snapshot_rows = session.execute(
+                select(PortfolioDailySnapshot).where(PortfolioDailySnapshot.account_id == aid)
+            ).scalars().all()
+            position_rows = session.execute(
+                select(PortfolioPosition).where(PortfolioPosition.account_id == aid)
+            ).scalars().all()
+            lot_rows = session.execute(
+                select(PortfolioPositionLot).where(PortfolioPositionLot.account_id == aid)
+            ).scalars().all()
+        self.assertEqual(len(snapshot_rows), 0)
+        self.assertEqual(len(position_rows), 0)
+        self.assertEqual(len(lot_rows), 0)
+
+    def test_delete_trade_invalidates_cache_and_removes_source_event(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=10000,
+            currency="CNY",
+        )
+        trade = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 2), 100.0)
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+
+        self.assertTrue(self.service.delete_trade_event(trade["id"]))
+
+        with self.db.get_session() as session:
+            trade_rows = session.execute(
+                select(PortfolioTrade).where(PortfolioTrade.account_id == aid)
+            ).scalars().all()
+            snapshot_rows = session.execute(
+                select(PortfolioDailySnapshot).where(PortfolioDailySnapshot.account_id == aid)
+            ).scalars().all()
+            lot_rows = session.execute(
+                select(PortfolioPositionLot).where(PortfolioPositionLot.account_id == aid)
+            ).scalars().all()
+        self.assertEqual(len(trade_rows), 0)
+        self.assertEqual(len(snapshot_rows), 0)
+        self.assertEqual(len(lot_rows), 0)
+
+    def test_concurrent_sell_race_allows_only_one_write(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=10,
+            market="cn",
+            currency="CNY",
+        )
+
+        barrier = threading.Barrier(3)
+        results: list[str] = []
+        errors: list[Exception] = []
+
+        def _worker(uid: str) -> None:
+            svc = PortfolioService()
+            barrier.wait()
+            try:
+                svc.record_trade(
+                    account_id=aid,
+                    symbol="600519",
+                    trade_date=date(2026, 1, 2),
+                    side="sell",
+                    quantity=10,
+                    price=11,
+                    market="cn",
+                    currency="CNY",
+                    trade_uid=uid,
+                )
+                results.append(uid)
+            except Exception as exc:  # pragma: no cover - asserted below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_worker, args=(f"sell-race-{idx}",), daemon=True)
+            for idx in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], PortfolioOversellError)
+
+        trades = self.service.list_trade_events(account_id=aid, page=1, page_size=20)
+        sell_count = sum(1 for item in trades["items"] if item["side"] == "sell")
+        self.assertEqual(sell_count, 1)
+
+    def test_concurrent_duplicate_full_close_sell_keeps_conflict_semantics(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=10,
+            market="cn",
+            currency="CNY",
+        )
+
+        barrier = threading.Barrier(3)
+        results: list[str] = []
+        errors: list[Exception] = []
+
+        def _worker() -> None:
+            svc = PortfolioService()
+            barrier.wait()
+            try:
+                svc.record_trade(
+                    account_id=aid,
+                    symbol="600519",
+                    trade_date=date(2026, 1, 2),
+                    side="sell",
+                    quantity=10,
+                    price=11,
+                    market="cn",
+                    currency="CNY",
+                    trade_uid="dup-race-sell-1",
+                )
+                results.append("ok")
+            except Exception as exc:  # pragma: no cover - asserted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, daemon=True) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], PortfolioConflictError)
+        self.assertIn("Duplicate trade_uid", str(errors[0]))
+
+    def test_event_symbol_filters_match_legacy_prefixed_symbols(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+
+        self.service.repo.add_trade(
+            account_id=aid,
+            trade_uid="legacy-prefixed-trade",
+            symbol="SH600519",
+            market="cn",
+            currency="CNY",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=100,
+            fee=0,
+            tax=0,
+        )
+        self.service.repo.add_corporate_action(
+            account_id=aid,
+            symbol="SH600519",
+            market="cn",
+            currency="CNY",
+            effective_date=date(2026, 1, 3),
+            action_type="cash_dividend",
+            cash_dividend_per_share=1.0,
+        )
+
+        trades = self.service.list_trade_events(account_id=aid, symbol="600519", page=1, page_size=20)
+        actions = self.service.list_corporate_action_events(account_id=aid, symbol="600519", page=1, page_size=20)
+
+        self.assertEqual(trades["total"], 1)
+        self.assertEqual(actions["total"], 1)
+        self.assertEqual(trades["items"][0]["symbol"], "SH600519")
+        self.assertEqual(actions["items"][0]["symbol"], "SH600519")
+
+    def test_event_symbol_filters_match_legacy_suffix_symbols(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+
+        self.service.repo.add_trade(
+            account_id=aid,
+            trade_uid="legacy-suffix-trade",
+            symbol="600519.SH",
+            market="cn",
+            currency="CNY",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=100,
+            fee=0,
+            tax=0,
+        )
+        self.service.repo.add_corporate_action(
+            account_id=aid,
+            symbol="600519.SH",
+            market="cn",
+            currency="CNY",
+            effective_date=date(2026, 1, 3),
+            action_type="cash_dividend",
+            cash_dividend_per_share=1.0,
+        )
+
+        trades = self.service.list_trade_events(account_id=aid, symbol="600519", page=1, page_size=20)
+        actions = self.service.list_corporate_action_events(account_id=aid, symbol="600519", page=1, page_size=20)
+
+        self.assertEqual(trades["total"], 1)
+        self.assertEqual(actions["total"], 1)
+        self.assertEqual(trades["items"][0]["symbol"], "600519.SH")
+        self.assertEqual(actions["items"][0]["symbol"], "600519.SH")
+
+    def test_event_symbol_filters_match_legacy_hk_variants(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="hk", base_currency="HKD")
+        aid = account["id"]
+
+        self.service.repo.add_trade(
+            account_id=aid,
+            trade_uid="legacy-hk-prefixed-trade",
+            symbol="HK700",
+            market="hk",
+            currency="HKD",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=400,
+            fee=0,
+            tax=0,
+        )
+        self.service.repo.add_trade(
+            account_id=aid,
+            trade_uid="legacy-hk-suffix-trade",
+            symbol="00700.HK",
+            market="hk",
+            currency="HKD",
+            trade_date=date(2026, 1, 3),
+            side="buy",
+            quantity=5,
+            price=410,
+            fee=0,
+            tax=0,
+        )
+        self.service.repo.add_trade(
+            account_id=aid,
+            trade_uid="legacy-hk-short-suffix-trade",
+            symbol="700.HK",
+            market="hk",
+            currency="HKD",
+            trade_date=date(2026, 1, 4),
+            side="buy",
+            quantity=3,
+            price=415,
+            fee=0,
+            tax=0,
+        )
+        self.service.repo.add_corporate_action(
+            account_id=aid,
+            symbol="HK700",
+            market="hk",
+            currency="HKD",
+            effective_date=date(2026, 1, 4),
+            action_type="cash_dividend",
+            cash_dividend_per_share=1.0,
+        )
+        self.service.repo.add_corporate_action(
+            account_id=aid,
+            symbol="00700.HK",
+            market="hk",
+            currency="HKD",
+            effective_date=date(2026, 1, 5),
+            action_type="cash_dividend",
+            cash_dividend_per_share=1.5,
+        )
+        self.service.repo.add_corporate_action(
+            account_id=aid,
+            symbol="700.HK",
+            market="hk",
+            currency="HKD",
+            effective_date=date(2026, 1, 6),
+            action_type="cash_dividend",
+            cash_dividend_per_share=2.0,
+        )
+
+        trades = self.service.list_trade_events(account_id=aid, symbol="HK00700", page=1, page_size=20)
+        actions = self.service.list_corporate_action_events(account_id=aid, symbol="HK00700", page=1, page_size=20)
+
+        self.assertEqual(trades["total"], 3)
+        self.assertEqual(actions["total"], 3)
+        self.assertEqual({item["symbol"] for item in trades["items"]}, {"HK700", "00700.HK", "700.HK"})
+        self.assertEqual({item["symbol"] for item in actions["items"]}, {"HK700", "00700.HK", "700.HK"})
+
+    def test_portfolio_write_session_maps_sqlite_locked_error(self) -> None:
+        repo = PortfolioRepository(db_manager=self.db)
+        session = self.db.get_session()
+        stmt_exc = OperationalError(
+            "BEGIN IMMEDIATE",
+            None,
+            sqlite3.OperationalError("database is locked"),
+        )
+
+        with patch.object(self.db, "get_session", return_value=session):
+            with patch.object(
+                session.connection(),
+                "exec_driver_sql",
+                side_effect=stmt_exc,
+            ):
+                with self.assertRaises(PortfolioBusyError):
+                    with repo.portfolio_write_session():
+                        pass
+
+
+if __name__ == "__main__":
+    unittest.main()

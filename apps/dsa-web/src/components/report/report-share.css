@@ -1,0 +1,42 @@
+.report-share-menu {
+  z-index: 160;
+  box-sizing: border-box;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 5px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 10px;
+  background: hsl(var(--card));
+  color: hsl(var(--foreground));
+  box-shadow: 0 8px 28px rgb(0 0 0 / 16%);
+  text-align: start;
+}
+
+.report-share-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 36px;
+  gap: 10px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 13px;
+  text-align: start;
+}
+
+.report-share-item svg { width: 16px; height: 16px; flex-shrink: 0; }
+.report-share-item:hover, .report-share-item:focus-visible {
+  background: hsl(var(--primary) / 9%);
+  color: hsl(var(--primary));
+}
+.report-share-item:focus-visible { outline: 1px solid currentColor; outline-offset: -1px; }
+.report-share-item[aria-disabled="true"] { cursor: progress; }
+.report-share-rule { margin: 4px 0; border-top: 1px solid hsl(var(--border)); }
+.report-share-feedback, .report-share-error {
+  margin: 4px 9px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.report-share-feedback { color: hsl(var(--muted-foreground)); }
+.report-share-error { color: hsl(var(--destructive)); }
